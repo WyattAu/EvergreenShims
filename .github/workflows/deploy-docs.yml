@@ -38,6 +38,7 @@ jobs:
 
       - name: Add llms.txt and robots.txt
         run: |
+          sudo chown -R $(id -u):$(id -g) _site 2>/dev/null || true
           printf '%s\n' "# Evergreen Shims" "" "> Shims for building container images, especially those without a healthcheck. Part of the WyattAu estate." \
             "## Docs" "" "- [Evergreen Shims site](https://evergreenshims.wyattau.com/)" "- [Source](https://github.com/WyattAu/EvergreenShims)" \
             "- [Wyatt's Notes hub](https://wyattsnotes.wyattau.com/)" "- [Estate tools](https://tools.wyattau.com/)" > _site/llms.txt
