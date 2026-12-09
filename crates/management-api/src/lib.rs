@@ -40,6 +40,13 @@ pub struct ShimState {
     capabilities: Vec<CapabilityInfo>,
 }
 
+/// Hard cap on retained metric series (audit 2026-12-09): the map is
+/// the write-open surface for future metric RPCs/extensions, and
+/// unbounded cardinality would grow `get_metrics` linearly forever.
+/// New names beyond the cap are REJECTED with a warn log; updates to
+/// existing names always land (counter increments are not cardinality).
+pub const MAX_SERIES: usize = 1024;
+
 fn extract_peer(request: &Request<impl std::any::Any>) -> IpAddr {
     request
         .metadata()
@@ -106,6 +113,30 @@ impl ShimState {
             metrics: Arc::new(RwLock::new(metrics)),
             capabilities,
         }
+    }
+
+    /// Upsert one metric series under the [`MAX_SERIES`] cardinality cap
+    /// (audit 2026-12-09): existing names update in place; a NEW name
+    /// beyond the cap is rejected with a warn and dropped.
+    ///
+    /// # Errors
+    /// [`Status::resource_exhausted`] when the series cap rejects the
+    /// metric.
+    pub async fn record_metric(&self, metric: Metric) -> Result<(), Status> {
+        let mut metrics = self.metrics.write().await;
+        if !metrics.contains_key(&metric.name) && metrics.len() >= MAX_SERIES {
+            tracing::warn!(
+                metric = %metric.name,
+                cap = MAX_SERIES,
+                "metric series cap reached — new series rejected"
+            );
+            return Err(Status::resource_exhausted(format!(
+                "metric series cap ({MAX_SERIES}) reached; {} rejected",
+                metric.name
+            )));
+        }
+        metrics.insert(metric.name.clone(), metric);
+        Ok(())
     }
 }
 
@@ -466,5 +497,75 @@ mod tests {
         for cap in &caps {
             assert!(!cap.version.is_empty());
         }
+    }
+
+    fn sample_metric(name: &str) -> Metric {
+        Metric {
+            name: name.to_string(),
+            value: 1.0,
+            labels: HashMap::new(),
+            r#type: MetricType::Gauge as i32,
+        }
+    }
+
+    /// New series land under the cap (audit 2026-12-09).
+    #[test]
+    fn record_metric_accepts_new_series_under_cap() {
+        let state = ShimState::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(state.record_metric(sample_metric("shim_custom_one")))
+            .unwrap();
+        let response = rt
+            .block_on(state.get_metrics(Request::new(GetMetricsRequest {})))
+            .unwrap();
+        assert!(response
+            .into_inner()
+            .metrics
+            .iter()
+            .any(|m| m.name == "shim_custom_one"));
+    }
+
+    /// At MAX_SERIES, NEW names are rejected with resource_exhausted;
+    /// updates to EXISTING names still land (cardinality is what the
+    /// cap bounds, not counter increments).
+    #[test]
+    fn record_metric_caps_series_and_allows_updates() {
+        let state = ShimState::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            for i in 0..MAX_SERIES {
+                let metric = match i {
+                    0 => sample_metric("shim_events_published_total"),
+                    1 => sample_metric("shim_health_status"),
+                    2 => sample_metric("shim_uptime_seconds"),
+                    _ => sample_metric(&format!("shim_cap_series_{i}")),
+                };
+                state.record_metric(metric).await.unwrap_or_else(|e| {
+                    panic!("insert {i} must stay under the cap: {e}");
+                });
+            }
+            assert_eq!(state.metrics.read().await.len(), MAX_SERIES);
+
+            // One past the cap: rejected, not stored.
+            let err = state
+                .record_metric(sample_metric("shim_one_too_many"))
+                .await
+                .expect_err("new series beyond the cap must be rejected");
+            assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+
+            // Update of an existing series at the cap: accepted.
+            let mut bump = sample_metric("shim_events_published_total");
+            bump.value = 42.0;
+            state.record_metric(bump).await.unwrap();
+            let stored = state
+                .metrics
+                .read()
+                .await
+                .get("shim_events_published_total")
+                .cloned()
+                .unwrap();
+            assert!((stored.value - 42.0).abs() < f64::EPSILON);
+            assert_eq!(state.metrics.read().await.len(), MAX_SERIES);
+        });
     }
 }
