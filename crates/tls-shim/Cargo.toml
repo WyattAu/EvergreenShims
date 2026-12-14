@@ -22,8 +22,13 @@ rustls-pemfile.workspace = true
 reqwest.workspace = true
 parking_lot.workspace = true
 rcgen.workspace = true
-acme-micro.workspace = true
+acme-micro = { workspace = true, optional = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+
+[features]
+# Opt-in Let's Encrypt issuance. Off by default: acme-micro pulls openssl,
+# whose libcrypto collides with aws-lc's at link time (PITFALLS.md, 2026-12-14).
+acme = ["dep:acme-micro"]
 
 [dev-dependencies]
 tempfile.workspace = true

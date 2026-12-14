@@ -133,6 +133,8 @@ pub struct TlsShim {
     vault_token: Option<String>,
     state: Arc<RwLock<TlsState>>,
     shutdown_tx: Option<watch::Sender<bool>>,
+    /// Atomic hot-swap slot (SPEC §7): new conns read `current()`, old keep prior `Arc`.
+    bundle_store: Arc<shim_core::CertBundleStore>,
 }
 
 impl TlsShim {
@@ -168,6 +170,7 @@ impl TlsShim {
                 last_renewal: None,
                 managed_certs: HashMap::new(),
             })),
+            bundle_store: Arc::new(shim_core::CertBundleStore::new()),
             shutdown_tx: None,
         }
     }
@@ -412,6 +415,7 @@ impl TlsShim {
     ///
     /// Requires port 80 to be accessible for HTTP-01 challenge validation.
     /// Uses Let's Encrypt staging by default; set TLS_LETSENCRYPT_PROD=true for production.
+    #[cfg(feature = "acme")]
     async fn obtain_letsencrypt_cert(&self) -> anyhow::Result<(String, String)> {
         if self.domain.is_empty() {
             anyhow::bail!("Domain required for Let's Encrypt");
@@ -582,7 +586,16 @@ impl TlsShim {
     pub async fn renew_certificate_async(&self) -> anyhow::Result<()> {
         let (cert_pem, key_pem) = match self.provider.as_str() {
             "internal-ca" => self.generate_internal_ca_cert()?,
-            "letsencrypt" => self.obtain_letsencrypt_cert().await?,
+            "letsencrypt" => {
+                #[cfg(feature = "acme")]
+                {
+                    self.obtain_letsencrypt_cert().await?
+                }
+                #[cfg(not(feature = "acme"))]
+                {
+                    anyhow::bail!("built without the `acme` feature: Let's Encrypt issuance is unavailable; use internal-ca or vault-pki")
+                }
+            }
             "vault-pki" => self.request_vault_cert().await?,
             _ => anyhow::bail!("Unknown TLS provider: {}", self.provider),
         };
@@ -610,6 +623,11 @@ impl TlsShim {
             key_pem: Some(key_pem),
         };
 
+        // Hot-swap publish (old conns keep prior Arc); skip if fingerprint unchanged.
+        if let (Some(cp), Some(kp)) = (cert.cert_pem.clone(), cert.key_pem.clone()) {
+            let version = self.state.read().certs_renewed + 1;
+            self.publish_bundle(cp, kp, version);
+        }
         self.register_cert(cert);
 
         let mut state = self.state.write();
@@ -627,6 +645,28 @@ impl TlsShim {
     /// Get the count of managed certificates.
     pub fn cert_count(&self) -> usize {
         self.state.read().managed_certs.len()
+    }
+
+    /// Publish cert into the atomic hot-swap slot (zero-downtime, SPEC §7).
+    /// Old connections keep the prior `Arc`; only rotates on new fingerprint.
+    pub fn publish_bundle(&self, cert_pem: String, key_pem: String, version: u64) -> bool {
+        let fp = Self::compute_fingerprint(&cert_pem);
+        let cur = self.bundle_store.current();
+        if !shim_core::CertBundleStore::is_rotation(cur.as_deref(), &fp) {
+            return false;
+        }
+        self.bundle_store.swap(shim_core::CertBundle {
+            cert_pem,
+            key_pem,
+            fingerprint: fp,
+            version,
+        });
+        true
+    }
+
+    /// Current bundle for new connections.
+    pub fn current_bundle(&self) -> Option<std::sync::Arc<shim_core::CertBundle>> {
+        self.bundle_store.current()
     }
 
     /// Get metrics snapshot.

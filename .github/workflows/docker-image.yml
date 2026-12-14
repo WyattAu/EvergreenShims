@@ -27,6 +27,9 @@ jobs:
   build:
     name: Build ${{ matrix.variant }} (${{ matrix.features }})
     runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
     timeout-minutes: 90
     strategy:
       matrix:

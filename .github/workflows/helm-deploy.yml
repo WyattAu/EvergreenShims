@@ -56,9 +56,11 @@ jobs:
           version: v3.14.0
 
       - name: Configure kubeconfig
+        env:
+          KUBE_CONFIG_STAGING: ${{ secrets.KUBE_CONFIG_STAGING }}
         run: |
           mkdir -p $HOME/.kube
-          echo "${{ secrets.KUBE_CONFIG_STAGING }}" | base64 -d > $HOME/.kube/config
+          echo "${KUBE_CONFIG_STAGING}" | base64 -d > $HOME/.kube/config
 
       - name: Deploy to staging
         run: |
@@ -84,9 +86,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
       - name: Configure kubeconfig
+        env:
+          KUBE_CONFIG_STAGING: ${{ secrets.KUBE_CONFIG_STAGING }}
         run: |
           mkdir -p $HOME/.kube
-          echo "${{ secrets.KUBE_CONFIG_STAGING }}" | base64 -d > $HOME/.kube/config
+          echo "${KUBE_CONFIG_STAGING}" | base64 -d > $HOME/.kube/config
 
       - name: Check pod readiness
         run: |
@@ -142,9 +146,11 @@ jobs:
           version: v3.14.0
 
       - name: Configure kubeconfig
+        env:
+          KUBE_CONFIG_PRODUCTION: ${{ secrets.KUBE_CONFIG_PRODUCTION }}
         run: |
           mkdir -p $HOME/.kube
-          echo "${{ secrets.KUBE_CONFIG_PRODUCTION }}" | base64 -d > $HOME/.kube/config
+          echo "${KUBE_CONFIG_PRODUCTION}" | base64 -d > $HOME/.kube/config
 
       - name: Deploy to production
         run: |

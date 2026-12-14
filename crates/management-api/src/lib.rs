@@ -122,6 +122,11 @@ impl ShimState {
     /// # Errors
     /// [`Status::resource_exhausted`] when the series cap rejects the
     /// metric.
+    // Status is tonic's native error type and callers match on it; boxing
+    // would change the public API for a rare cap-rejection path, and a
+    // custom error enum is a management-API refactor. Lint waived with
+    // that recorded (2026-12-13, unblocks the repo's own pre-commit hook).
+    #[allow(clippy::result_large_err)]
     pub async fn record_metric(&self, metric: Metric) -> Result<(), Status> {
         let mut metrics = self.metrics.write().await;
         if !metrics.contains_key(&metric.name) && metrics.len() >= MAX_SERIES {
