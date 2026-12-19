@@ -182,12 +182,65 @@ impl SchedulerShim {
             .collect()
     }
 
+    /// Historical scheduler shape (capped + up to +50% spread, SPEC §5 Loop15).
+    /// Legacy: `delay ∈ [capped, 1.5*capped]`, CAN exceed `max_delay_secs`.
+    /// Kept for compat; execution path now defaults to core Full-jitter.
+    /// See `retry_delay_for_attempt` + `SCHEDULER_RETRY_MODE=legacy` rollback.
+    #[deprecated(
+        since = "2.1.0",
+        note = "Use retry_delay_for_attempt (core Full-jitter by default); legacy can exceed max_delay_secs"
+    )]
     pub fn retry_delay(attempt: u32, config: &RetryConfig) -> Duration {
+        #[allow(deprecated)]
+        Self::retry_delay_legacy(attempt, config)
+    }
+
+    /// Legacy implementation (pre-Loop15 default). Same as old `retry_delay`.
+    /// Deprecated: execution path uses `retry_delay_for_attempt` (core by default).
+    /// Removal blocked until `SCHEDULER_RETRY_MODE=legacy` window closes (≥3.0.0 per STABILITY.md).
+    #[deprecated(
+        since = "2.1.0",
+        note = "Use retry_delay_for_attempt or retry_delay_core (canonical Full-jitter)"
+    )]
+    pub fn retry_delay_legacy(attempt: u32, config: &RetryConfig) -> Duration {
         let base = config.base_delay_secs;
         let delay_secs = base * 2u32.saturating_pow(attempt.min(31)) as u64;
         let capped = delay_secs.min(config.max_delay_secs);
         let jitter = (capped as f64 * 0.5 * fastrand::f32() as f64) as u64;
         Duration::from_secs(capped + jitter)
+    }
+
+    /// `true` iff `SCHEDULER_RETRY_MODE=legacy` (rollback window, default: core).
+    pub fn retry_mode_is_legacy() -> bool {
+        std::env::var("SCHEDULER_RETRY_MODE")
+            .map(|v| v.eq_ignore_ascii_case("legacy"))
+            .unwrap_or(false)
+    }
+
+    /// Dispatch: core Full-jitter by default, legacy only on explicit opt-in.
+    /// Lean: `core_within_hist_upper` — core never exceeds legacy worst-case.
+    pub fn retry_delay_for_attempt(attempt: u32, config: &RetryConfig) -> Duration {
+        if Self::retry_mode_is_legacy() {
+            #[allow(deprecated)]
+            Self::retry_delay_legacy(attempt, config)
+        } else {
+            Self::retry_delay_core(attempt, config)
+        }
+    }
+
+    /// Convert local config to the shared core policy (Full jitter).
+    pub fn to_core_retry_config(config: &RetryConfig) -> shim_core::RetryConfig {
+        shim_core::RetryConfig {
+            max_retries: config.max_retries,
+            base_delay_secs: config.base_delay_secs,
+            max_delay_secs: config.max_delay_secs,
+            jitter: shim_core::JitterMode::Full,
+        }
+    }
+
+    /// Core-policy delay (SPEC §5 canonical Full-jitter). New code path.
+    pub fn retry_delay_core(attempt: u32, config: &RetryConfig) -> Duration {
+        shim_core::compute_delay(attempt, &Self::to_core_retry_config(config))
     }
 
     pub fn jitter_offset() -> Duration {
@@ -348,7 +401,7 @@ impl SchedulerShim {
                 let max_attempts = task_config.retry.max_retries + 1;
                 for attempt in 0..max_attempts {
                     if attempt > 0 {
-                        let delay = Self::retry_delay(attempt - 1, &task_config.retry);
+                        let delay = Self::retry_delay_for_attempt(attempt - 1, &task_config.retry);
                         tasks_retried.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::select! {
                             _ = shutdown_rx.changed() => return,
@@ -484,7 +537,9 @@ impl Capability for SchedulerShim {
 
 #[cfg(test)]
 mod tests {
+    #![allow(deprecated)]
     use super::*;
+    use serial_test::serial;
 
     #[test]
     fn test_parse_valid_cron() {
@@ -524,6 +579,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_retry_delay_exponential() {
         let config = RetryConfig {
             max_retries: 5,
@@ -538,6 +594,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_retry_delay_capped() {
         let config = RetryConfig {
             max_retries: 10,
@@ -546,6 +603,65 @@ mod tests {
         };
         let delay = SchedulerShim::retry_delay(5, &config);
         assert!(delay.as_secs() <= 30);
+    }
+
+    #[test]
+    fn test_retry_core_within_cap() {
+        // Loop15 cutover: core Full-jitter never exceeds max (Lean core_bridge_bounded).
+        let config = RetryConfig {
+            max_retries: 10,
+            base_delay_secs: 10,
+            max_delay_secs: 20,
+        };
+        for a in 0..8 {
+            assert!(SchedulerShim::retry_delay_core(a, &config).as_secs() <= 20);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_retry_for_attempt_defaults_to_core() {
+        // Default (no env) dispatches to core; legacy needs explicit opt-in.
+        temp_env::with_var_unset("SCHEDULER_RETRY_MODE", || {
+            let config = RetryConfig {
+                max_retries: 3,
+                base_delay_secs: 8,
+                max_delay_secs: 20,
+            };
+            for a in 0..6 {
+                assert!(SchedulerShim::retry_delay_for_attempt(a, &config).as_secs() <= 20);
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
+    #[allow(deprecated)]
+    fn test_retry_for_attempt_legacy_rollback() {
+        // Loop28: rollback window lock — explicit opt-in dispatches to the
+        // legacy shape ([capped, 1.5*capped], CAN exceed max). This behavioral
+        // difference is why deletion stays blocked until 3.0.0.
+        temp_env::with_var("SCHEDULER_RETRY_MODE", Some("legacy"), || {
+            assert!(SchedulerShim::retry_mode_is_legacy());
+            let config = RetryConfig {
+                max_retries: 10,
+                base_delay_secs: 10,
+                max_delay_secs: 20,
+            };
+            for a in 0..8 {
+                let d = SchedulerShim::retry_delay_for_attempt(a, &config);
+                let capped = (10u64.saturating_mul(2u64.saturating_pow(a.min(31)))).min(20);
+                assert!(
+                    d.as_secs() >= capped,
+                    "attempt {a}: legacy below capped {capped}: {d:?}"
+                );
+                assert!(
+                    d.as_secs() <= capped + capped / 2,
+                    "attempt {a}: legacy above 1.5x capped: {d:?}"
+                );
+            }
+        });
+        assert!(!SchedulerShim::retry_mode_is_legacy());
     }
 
     #[test]

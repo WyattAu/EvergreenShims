@@ -154,9 +154,32 @@ impl ShimMetrics {
         }
     }
 
-    /// Record an error.
+    /// Record an error (bounded label; SPEC §10).
+    /// Unbounded values (empty/>128 chars/control chars) are coarsened to `"other"`
+    /// so cardinality stays capped (Lean: overflow bucket instead of explosion).
     pub fn record_error(&self, error_type: &str) {
-        self.errors_total.with_label_values(&[error_type]).inc();
+        let safe = crate::metric_guard::sanitize_label_value(error_type)
+            .unwrap_or_else(|| "other".to_string());
+        self.errors_total.with_label_values(&[safe.as_str()]).inc();
+    }
+
+    /// Naming audit: returns violations (`counter missing _total`, `gauge ending _total`).
+    pub fn audit_names(names: &[(&str, bool)]) -> Vec<String> {
+        names
+            .iter()
+            .filter_map(|(n, is_counter)| {
+                let ok = if *is_counter {
+                    crate::metric_guard::is_valid_counter_name(n)
+                } else {
+                    crate::metric_guard::is_valid_gauge_name(n)
+                };
+                if ok {
+                    None
+                } else {
+                    Some(format!("invalid metric name: {n}"))
+                }
+            })
+            .collect()
     }
 
     /// Set health status from bool.

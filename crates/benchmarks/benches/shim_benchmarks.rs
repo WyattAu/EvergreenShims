@@ -60,11 +60,38 @@ fn bench_migration_checksum(c: &mut Criterion) {
     });
 }
 
+fn bench_storage_expired_100k(c: &mut Criterion) {
+    // Loop24: shared retention policy at 100k mixed bases/WAL (pgBackRest rule).
+    use shim_core::storage::{expired_records, RetentionRecord, StorageTier};
+    let now = 20_000_000u64;
+    let mut recs = Vec::with_capacity(100_000);
+    for i in 0..50_000u64 {
+        recs.push(RetentionRecord {
+            name: format!("base-{i}"),
+            created_epoch_secs: now - (i % 60) * 86_400,
+            is_wal: false,
+            base_name: None,
+            tier: StorageTier::Hot,
+        });
+        recs.push(RetentionRecord {
+            name: format!("wal-{i}"),
+            created_epoch_secs: now - 40 * 86_400,
+            is_wal: true,
+            base_name: Some(format!("base-{i}")),
+            tier: StorageTier::Warm,
+        });
+    }
+    c.bench_function("storage_expired_100k", |b| {
+        b.iter(|| expired_records(&recs, now, 30));
+    });
+}
+
 criterion_group!(
     benches,
     bench_backup_checksum,
     bench_cache_set_get,
     bench_encryption,
     bench_migration_checksum,
+    bench_storage_expired_100k,
 );
 criterion_main!(benches);

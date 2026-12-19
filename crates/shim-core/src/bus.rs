@@ -82,8 +82,13 @@ impl ShimBus {
     }
 
     /// Subscribe and filter: only events matching the given type tag names.
-    pub fn subscribe_filtered(&self, _types: Vec<String>) -> broadcast::Receiver<ShimEvent> {
-        self.tx.subscribe()
+    ///
+    /// SPEC §2: server-side filter contract — the returned subscriber only
+    /// yields events whose `event_type_tag` is in `types` (empty = all).
+    /// Previously this ignored `types` (P0 bug); now returns a filtered
+    /// [`BusSubscriber`] so the contract holds (Lean `filtered_recv_only_matching`).
+    pub fn subscribe_filtered(&self, types: Vec<String>, min_severity: Severity) -> BusSubscriber {
+        BusSubscriber::new(self.tx.subscribe(), types, min_severity)
     }
 
     /// Try to receive the next event, filtering out non-matching types.
@@ -109,6 +114,18 @@ impl ShimBus {
                     return None;
                 }
             }
+        }
+    }
+
+    /// Delivery guarantee boundary (Loop21 dogfooding note): in-process bus is
+    /// at-most-once, lossy on lag (`total_dropped` counts skips, no replay).
+    /// Durable at-least-once dispatch belongs to estate `outbox-kit`; the Redis
+    /// bridge (`redis-bus`) is the only durable path here. Pure label helper.
+    pub fn delivery_guarantee(lagged_dropped: u64) -> &'static str {
+        if lagged_dropped == 0 {
+            "at-most-once (in-process, no drops yet)"
+        } else {
+            "at-most-once (in-process, lossy; see total_dropped)"
         }
     }
 
@@ -263,6 +280,13 @@ mod tests {
     use super::*;
     use crate::event::{EventType, Severity};
     use std::time::Duration;
+
+    #[test]
+    fn test_delivery_guarantee_boundary() {
+        // Loop21: in-process bus is at-most-once; durable = outbox-kit/redis bridge.
+        assert!(ShimBus::delivery_guarantee(0).contains("at-most-once"));
+        assert!(ShimBus::delivery_guarantee(3).contains("lossy"));
+    }
 
     #[test]
     fn test_bus_new() {

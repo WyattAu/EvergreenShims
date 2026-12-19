@@ -22,6 +22,25 @@ impl fmt::Display for ConfigValidationError {
 
 impl std::error::Error for ConfigValidationError {}
 
+/// Estate alignment (Loop21 dogfooding spike): `envstack`/`config-kit` layered
+/// precedence is env > TOML > defaults with strict unknown-key errors.
+/// `Config::load` already implements file-base + env-override; this pure helper
+/// locks the precedence + strict-gate semantics without a new dependency.
+/// Returns the winning source for a key present in each layer.
+pub fn precedence_winner<'a>(
+    env: Option<&'a str>,
+    file: Option<&'a str>,
+    default: Option<&'a str>,
+) -> Option<&'a str> {
+    env.or(file).or(default)
+}
+
+/// Strict-gate: name the first unknown top-level key (estate `load_strict`).
+/// `None` = clean; `Some(key)` = typo'd key to surface in the error.
+pub fn first_unknown_key<'a>(known: &[&str], present: &[&'a str]) -> Option<&'a str> {
+    present.iter().find(|k| !known.contains(k)).copied()
+}
+
 /// Check whether config validation is enabled via the `SHIM_VALIDATE_CONFIG`
 /// environment variable. Defaults to `true`.
 pub fn validation_enabled() -> bool {
@@ -978,6 +997,27 @@ mod tests {
     fn test_process_config_default_command_is_empty() {
         let config = ProcessConfig::default();
         assert_eq!(config.command, "");
+    }
+
+    #[test]
+    fn test_precedence_env_over_file_over_default() {
+        // Loop21: env > file > default (envstack/config-kit ladder).
+        assert_eq!(
+            precedence_winner(Some("e"), Some("f"), Some("d")),
+            Some("e")
+        );
+        assert_eq!(precedence_winner(None, Some("f"), Some("d")), Some("f"));
+        assert_eq!(precedence_winner(None, None, Some("d")), Some("d"));
+        assert_eq!(precedence_winner(None, None, None), None);
+    }
+
+    #[test]
+    fn test_strict_gate_names_unknown_key() {
+        // Loop21: strict mode names the typo'd key (estate load_strict).
+        let known = ["host", "port"];
+        let present = ["host", "porrt"];
+        assert_eq!(first_unknown_key(&known, &present), Some("porrt"));
+        assert_eq!(first_unknown_key(&known, &["host", "port"]), None);
     }
 
     #[test]

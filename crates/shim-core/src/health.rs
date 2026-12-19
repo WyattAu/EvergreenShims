@@ -32,6 +32,64 @@ impl HealthStatus {
     }
 }
 
+/// Estate alignment (Loop20 dogfooding spike): `healthkit` readiness semantics.
+/// Degraded answers 200 by default (stays in LB pool), 503 only in strict mode;
+/// Unhealthy is always 503. No new dependency — pure mapping, full migration later.
+pub fn http_status_compatible(healthy: bool, degraded: bool, strict: bool) -> u16 {
+    if healthy && !degraded {
+        200
+    } else if degraded {
+        if strict {
+            503
+        } else {
+            200
+        }
+    } else {
+        503
+    }
+}
+
+/// Estate alignment (Loop27 dogfooding spike): `healthkit` runs named probes
+/// concurrently with per-probe timeouts and rolls groups up worst-of.
+/// Pure adapter, no new dependency — full `HealthRegistry` migration later.
+/// Rollup: any `Unhealthy` → `Unhealthy`; else any `Unknown` → `Unknown`;
+/// else `Healthy` (empty group is vacuously healthy).
+pub fn group_status(results: &[HealthStatus]) -> HealthStatus {
+    if results.contains(&HealthStatus::Unhealthy) {
+        HealthStatus::Unhealthy
+    } else if results.contains(&HealthStatus::Unknown) {
+        HealthStatus::Unknown
+    } else {
+        HealthStatus::Healthy
+    }
+}
+
+/// Run async probe futures concurrently, each with `timeout`.
+/// Timed-out or panicked probes map to `Unhealthy` (fail-closed).
+/// Order of `checks` is preserved in the output. Boxed futures so
+/// heterogeneous probes (tcp/exec/custom) can share one group.
+pub async fn join_checks(
+    checks: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = HealthStatus> + Send>>>,
+    timeout: std::time::Duration,
+) -> Vec<HealthStatus> {
+    let handles: Vec<_> = checks
+        .into_iter()
+        .map(|f| {
+            tokio::spawn(async move {
+                match tokio::time::timeout(timeout, f).await {
+                    Ok(s) => s,
+                    Err(_) => HealthStatus::Unhealthy,
+                }
+            })
+        })
+        .collect();
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        out.push(h.await.unwrap_or(HealthStatus::Unhealthy));
+    }
+    out
+}
+
 /// Health check trait.
 #[allow(clippy::double_must_use)] // async_trait's boxed-future desugaring trips it
 #[async_trait::async_trait]
@@ -335,6 +393,72 @@ mod tests {
         assert!(HealthStatus::Healthy.is_ready());
         assert!(!HealthStatus::Unhealthy.is_ready());
         assert!(!HealthStatus::Unknown.is_ready());
+    }
+
+    #[test]
+    fn test_group_status_worst_of() {
+        // Loop27: healthkit group rollup — Unhealthy dominates Unknown dominates Healthy.
+        assert_eq!(group_status(&[]), HealthStatus::Healthy);
+        assert_eq!(
+            group_status(&[HealthStatus::Healthy, HealthStatus::Healthy]),
+            HealthStatus::Healthy
+        );
+        assert_eq!(
+            group_status(&[HealthStatus::Healthy, HealthStatus::Unknown]),
+            HealthStatus::Unknown
+        );
+        assert_eq!(
+            group_status(&[HealthStatus::Unknown, HealthStatus::Unhealthy]),
+            HealthStatus::Unhealthy
+        );
+        assert_eq!(
+            group_status(&[HealthStatus::Healthy, HealthStatus::Unhealthy]),
+            HealthStatus::Unhealthy
+        );
+    }
+
+    #[tokio::test]
+    async fn test_join_checks_timeout_fail_closed() {
+        // Loop27: concurrent probes, slow one exceeds 50ms timeout → Unhealthy.
+        let out = join_checks(
+            vec![
+                Box::pin(async { HealthStatus::Healthy })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = HealthStatus> + Send>>,
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    HealthStatus::Healthy
+                })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = HealthStatus> + Send>>,
+            ],
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(out, vec![HealthStatus::Healthy, HealthStatus::Unhealthy]);
+        assert_eq!(group_status(&out), HealthStatus::Unhealthy);
+    }
+
+    #[tokio::test]
+    async fn test_join_checks_all_healthy() {
+        type F = std::pin::Pin<Box<dyn std::future::Future<Output = HealthStatus> + Send>>;
+        let out = join_checks(
+            vec![
+                Box::pin(async { HealthStatus::Healthy }) as F,
+                Box::pin(async { HealthStatus::Healthy }) as F,
+            ],
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(group_status(&out), HealthStatus::Healthy);
+    }
+
+    #[test]
+    fn test_http_status_healthkit_semantics() {
+        // Loop20: degraded stays 200 by default, 503 strict; unhealthy always 503.
+        assert_eq!(http_status_compatible(true, false, false), 200);
+        assert_eq!(http_status_compatible(true, true, false), 200);
+        assert_eq!(http_status_compatible(true, true, true), 503);
+        assert_eq!(http_status_compatible(false, false, false), 503);
+        assert_eq!(http_status_compatible(false, false, true), 503);
     }
 
     #[tokio::test]

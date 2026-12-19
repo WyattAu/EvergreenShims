@@ -68,6 +68,37 @@ impl ReloadMetrics {
     }
 }
 
+/// Resolve the real file to watch (SPEC §8, K8s symlink pitfall).
+/// K8s ConfigMaps mount as `..data` symlink swap + relative symlinks;
+/// watching the parent dir misses atomic swaps and fires spuriously.
+/// Returns canonical file path: follows symlinks, falls back to input.
+// ignorecq: reason=Needs filesystem access for search
+pub fn canonical_watch_path(path: &std::path::Path) -> std::path::PathBuf {
+    // If path itself is a symlink (K8s `config.toml -> ..data/config.toml`),
+    // resolve to the link target's parent handling; else canonicalize fallback.
+    if let Ok(link) = std::fs::read_link(path) {
+        let resolved = if link.is_absolute() {
+            link
+        } else {
+            path.parent()
+                .unwrap_or(std::path::Path::new("."))
+                .join(link)
+        };
+        return resolved;
+    }
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// True when content hash actually changed (debounce + hash gate).
+pub fn hash_changed(old: Option<&str>, new: Option<&str>) -> bool {
+    match (old, new) {
+        (None, None) => false,
+        (None, Some(_)) => true,
+        (Some(_), None) => true,
+        (Some(a), Some(b)) => a != b,
+    }
+}
+
 /// Watches a config file for changes and triggers reload.
 pub struct ConfigWatcher {
     /// Path to watch.
@@ -83,10 +114,11 @@ pub struct ConfigWatcher {
 impl ConfigWatcher {
     /// Create a new config watcher, loading initial config from the given path.
     pub fn new(path: impl AsRef<Path>) -> Self {
+        let watched = canonical_watch_path(path.as_ref());
         let config =
             Config::from_file(path.as_ref().to_str().unwrap_or("shim.toml")).unwrap_or_default();
         Self {
-            path: path.as_ref().to_path_buf(),
+            path: watched,
             config: Arc::new(RwLock::new(config)),
             debounce: Duration::from_millis(500),
             metrics: None,
@@ -95,10 +127,11 @@ impl ConfigWatcher {
 
     /// Create with custom debounce interval.
     pub fn with_debounce(path: impl AsRef<Path>, debounce: Duration) -> Self {
+        let watched = canonical_watch_path(path.as_ref());
         let config =
             Config::from_file(path.as_ref().to_str().unwrap_or("shim.toml")).unwrap_or_default();
         Self {
-            path: path.as_ref().to_path_buf(),
+            path: watched,
             config: Arc::new(RwLock::new(config)),
             debounce,
             metrics: None,

@@ -115,6 +115,21 @@ pub struct BackupState {
     pub last_backup_size: u64,
     /// History of recent backups for retention tracking.
     pub backup_history: Vec<BackupEntry>,
+    /// WAL segments for PITR (pgBackRest rule: WAL expires iff its base expired).
+    pub wal_history: Vec<WalEntry>,
+}
+
+/// WAL segment tracked for PITR retention (Loop15 E2E).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalEntry {
+    /// WAL segment filename.
+    pub filename: String,
+    /// When the segment was archived.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Base backup this WAL belongs to (None = orphan, falls back to age rule).
+    pub base_name: Option<String>,
+    /// Size in bytes.
+    pub size_bytes: u64,
 }
 
 impl BackupState {
@@ -127,7 +142,17 @@ impl BackupState {
             last_backup: None,
             last_backup_size: 0,
             backup_history: Vec::new(),
+            wal_history: Vec::new(),
         }
+    }
+
+    fn record_wal(&mut self, filename: String, base_name: Option<String>, size_bytes: u64) {
+        self.wal_history.push(WalEntry {
+            filename,
+            created_at: chrono::Utc::now(),
+            base_name,
+            size_bytes,
+        });
     }
 
     fn record_backup(&mut self, filename: String, size_bytes: u64, checksum: String) {
@@ -149,20 +174,26 @@ impl BackupState {
     }
 
     fn cleanup_retention(&mut self, retention_days: u32) -> Vec<String> {
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days as i64);
-        let before = self.backup_history.len();
-
-        let expired: Vec<String> = self
+        // Loop17: delegate to shared policy (base-only view, no WAL) — Lean
+        // `base_only_unified`. Same cutoff semantics, single implementation.
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let recs: Vec<shim_core::storage::RetentionRecord> = self
             .backup_history
             .iter()
-            .filter(|e| e.created_at < cutoff)
-            .map(|e| e.filename.clone())
+            .map(|e| shim_core::storage::RetentionRecord {
+                name: e.filename.clone(),
+                created_epoch_secs: e.created_at.timestamp().max(0) as u64,
+                is_wal: false,
+                base_name: None,
+                tier: shim_core::storage::StorageTier::Hot,
+            })
             .collect();
-
-        self.backup_history.retain(|e| e.created_at >= cutoff);
+        let expired = shim_core::storage::expired_records(&recs, now, retention_days);
+        let before = self.backup_history.len();
+        self.backup_history
+            .retain(|e| !expired.contains(&e.filename));
         self.backups_expired += before as u64 - self.backup_history.len() as u64;
         self.backups_retained = self.backup_history.len() as u64;
-
         expired
     }
 
@@ -518,9 +549,88 @@ impl BackupShim {
     }
 
     /// Clean up expired backups based on retention policy.
+    ///
+    /// Deprecated (Loop16 deprecation window): base-only cutoff, ignores WAL.
+    /// Prefer `cleanup_retention_wal_aware(now_epoch_secs)` for pgBackRest-correct
+    /// expiry. Removal blocked until downstream callers migrate (6 in-repo tests
+    /// still exercise this path).
+    #[deprecated(
+        since = "2.1.0",
+        note = "Use cleanup_retention_wal_aware(now_epoch_secs) for WAL-correct expiry"
+    )]
     pub fn cleanup_retention(&self) -> Vec<String> {
         let mut state = lock_mutex(&self.state);
         state.cleanup_retention(self.retention_days)
+    }
+
+    /// Shared-policy S3 destination (SPEC §4, consolidation Pair B).
+    /// Unifies `BACKUP_*` env naming into one struct; client construction stays via `blobkit`.
+    pub fn s3_dest(&self) -> shim_core::S3Dest {
+        shim_core::S3Dest {
+            bucket: self.s3_bucket.clone(),
+            region: self.s3_region.clone(),
+            prefix: self.s3_prefix.clone(),
+            force_path_style: self.s3_force_path_style,
+        }
+    }
+
+    /// Expiry via shared `shim-core::storage` policy (WAL-aware, Loop15 E2E).
+    /// Maps base history + `wal_history` to `RetentionRecord`.
+    /// pgBackRest rule: WAL expires iff its base expired (or by age if orphan).
+    /// Lean: `wal_expires_with_base`, `wal_kept_while_base_live`, `wal_orphan_ages_out`.
+    pub fn expired_via_shared_policy(&self, now_epoch_secs: u64) -> Vec<String> {
+        let state = lock_mutex(&self.state);
+        let mut recs: Vec<shim_core::storage::RetentionRecord> = state
+            .backup_history
+            .iter()
+            .map(|e| shim_core::storage::RetentionRecord {
+                name: e.filename.clone(),
+                created_epoch_secs: e.created_at.timestamp().max(0) as u64,
+                is_wal: false,
+                base_name: None,
+                tier: shim_core::storage::StorageTier::Hot,
+            })
+            .collect();
+        recs.extend(
+            state
+                .wal_history
+                .iter()
+                .map(|w| shim_core::storage::RetentionRecord {
+                    name: w.filename.clone(),
+                    created_epoch_secs: w.created_at.timestamp().max(0) as u64,
+                    is_wal: true,
+                    base_name: w.base_name.clone(),
+                    tier: shim_core::storage::StorageTier::Warm,
+                }),
+        );
+        shim_core::storage::expired_records(&recs, now_epoch_secs, self.retention_days)
+    }
+
+    /// WAL-aware cleanup (Loop15): shared-policy expiry applied to state.
+    /// Removes expired bases + WAL from both histories; returns deleted names.
+    /// Legacy `cleanup_retention` (base-only, cutoff) kept for compat.
+    pub fn cleanup_retention_wal_aware(&self, now_epoch_secs: u64) -> Vec<String> {
+        let expired = self.expired_via_shared_policy(now_epoch_secs);
+        let mut state = lock_mutex(&self.state);
+        state
+            .backup_history
+            .retain(|e| !expired.contains(&e.filename));
+        state.wal_history.retain(|w| !expired.contains(&w.filename));
+        let n = expired.len() as u64;
+        state.backups_expired += n;
+        state.backups_retained = (state.backup_history.len() + state.wal_history.len()) as u64;
+        expired
+    }
+
+    /// Record a WAL segment (PITR). `base_name` pins it to a base backup.
+    pub fn record_wal(&self, filename: String, base_name: Option<String>, size_bytes: u64) {
+        let mut state = lock_mutex(&self.state);
+        state.record_wal(filename, base_name, size_bytes);
+    }
+
+    /// Number of tracked WAL segments.
+    pub fn wal_count(&self) -> usize {
+        lock_mutex(&self.state).wal_history.len()
     }
 
     /// Record a successful backup in history.
@@ -1170,6 +1280,81 @@ mod tests {
     }
 
     #[test]
+    fn test_wal_pinned_while_base_live() {
+        // Loop15 E2E: old WAL pinned by live base is kept; expires with base.
+        let now = 10_000_000u64;
+        let recs = vec![
+            shim_core::storage::RetentionRecord {
+                name: "base-1".into(),
+                created_epoch_secs: now - 5 * 86_400,
+                is_wal: false,
+                base_name: None,
+                tier: shim_core::storage::StorageTier::Hot,
+            },
+            shim_core::storage::RetentionRecord {
+                name: "wal-1".into(),
+                created_epoch_secs: now - 40 * 86_400,
+                is_wal: true,
+                base_name: Some("base-1".into()),
+                tier: shim_core::storage::StorageTier::Warm,
+            },
+        ];
+        assert!(shim_core::storage::expired_records(&recs, now, 30).is_empty());
+        let recs_expired = vec![
+            shim_core::storage::RetentionRecord {
+                name: "base-0".into(),
+                created_epoch_secs: now - 40 * 86_400,
+                is_wal: false,
+                base_name: None,
+                tier: shim_core::storage::StorageTier::Hot,
+            },
+            shim_core::storage::RetentionRecord {
+                name: "wal-0".into(),
+                created_epoch_secs: now - 39 * 86_400,
+                is_wal: true,
+                base_name: Some("base-0".into()),
+                tier: shim_core::storage::StorageTier::Warm,
+            },
+        ];
+        let mut e = shim_core::storage::expired_records(&recs_expired, now, 30);
+        e.sort();
+        assert_eq!(e, vec!["base-0", "wal-0"]);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_legacy_delegates_to_shared_when_no_wal() {
+        // Loop17+22: sole legacy lock — base-only `cleanup_retention` == shared path.
+        // All other retention tests use `cleanup_retention_wal_aware`; removal
+        // blocked until 3.0.0 per STABILITY.md.
+        let shim = BackupShim {
+            retention_days: 7,
+            ..BackupShim::new()
+        };
+        {
+            let mut state = shim.state.lock().unwrap();
+            state.backup_history.push(BackupEntry {
+                filename: "old.sql.gz".to_string(),
+                created_at: chrono::Utc::now() - chrono::Duration::days(30),
+                size_bytes: 100,
+                checksum: "ck".to_string(),
+            });
+            state.backup_history.push(BackupEntry {
+                filename: "new.sql.gz".to_string(),
+                created_at: chrono::Utc::now() - chrono::Duration::days(1),
+                size_bytes: 100,
+                checksum: "ck".to_string(),
+            });
+            state.backups_retained = 2;
+        }
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let via_shared = shim.expired_via_shared_policy(now);
+        assert_eq!(via_shared, vec!["old.sql.gz".to_string()]);
+        let expired = shim.cleanup_retention();
+        assert_eq!(expired, vec!["old.sql.gz".to_string()]);
+    }
+
+    #[test]
     fn test_validate_backup_wrong_size() {
         let shim = BackupShim::new();
         let data = b"test";
@@ -1240,7 +1425,8 @@ mod tests {
         };
         shim.record_backup("recent.sql.gz".to_string(), 100, "ck".to_string());
 
-        let expired = shim.cleanup_retention();
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let expired = shim.cleanup_retention_wal_aware(now);
         assert!(expired.is_empty());
         let state = shim.state.lock().unwrap();
         assert_eq!(state.backups_retained, 1);
@@ -1273,7 +1459,8 @@ mod tests {
             state.backups_retained = 2;
         }
 
-        let expired = shim.cleanup_retention();
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let expired = shim.cleanup_retention_wal_aware(now);
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0], "old.sql.gz");
 
@@ -1741,7 +1928,8 @@ mod tests {
             state.backups_retained = 2;
         }
 
-        let expired = shim.cleanup_retention();
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let expired = shim.cleanup_retention_wal_aware(now);
         assert_eq!(expired.len(), 2);
         assert!(expired.contains(&"old1.sql.gz".to_string()));
         assert!(expired.contains(&"old2.sql.gz".to_string()));
@@ -1771,7 +1959,8 @@ mod tests {
             state.backups_retained = 1;
         }
 
-        let expired = shim.cleanup_retention();
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let expired = shim.cleanup_retention_wal_aware(now);
         assert!(expired.is_empty());
         let state = shim.state.lock().unwrap();
         assert_eq!(state.backup_history.len(), 1);
@@ -1796,7 +1985,8 @@ mod tests {
             state.backups_retained = 1;
         }
 
-        let expired = shim.cleanup_retention();
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let expired = shim.cleanup_retention_wal_aware(now);
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0], "expired.sql.gz");
     }
@@ -1967,7 +2157,8 @@ mod tests {
             state.backups_retained = 3;
         }
 
-        let expired = shim.cleanup_retention();
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let expired = shim.cleanup_retention_wal_aware(now);
         assert_eq!(expired.len(), 2);
 
         let state = shim.state.lock().unwrap();

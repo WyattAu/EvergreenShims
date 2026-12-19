@@ -65,6 +65,30 @@ impl std::fmt::Display for StorageTier {
     }
 }
 
+/// Dogfooding note (Loop19 estate audit): this enum mirrors
+/// `shim-core::storage::StorageTier` 1:1 by design (Lean `tier_roundtrip`).
+/// Kept as a local type (not a re-export) so serialized `ArchivedRecord`s stay
+/// stable if core gains tiers; convert via `From` (total, no 4th tier).
+impl From<shim_core::storage::StorageTier> for StorageTier {
+    fn from(t: shim_core::storage::StorageTier) -> Self {
+        match t {
+            shim_core::storage::StorageTier::Hot => Self::Hot,
+            shim_core::storage::StorageTier::Warm => Self::Warm,
+            shim_core::storage::StorageTier::Cold => Self::Cold,
+        }
+    }
+}
+
+impl From<StorageTier> for shim_core::storage::StorageTier {
+    fn from(t: StorageTier) -> Self {
+        match t {
+            StorageTier::Hot => Self::Hot,
+            StorageTier::Warm => Self::Warm,
+            StorageTier::Cold => Self::Cold,
+        }
+    }
+}
+
 /// An archived record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchivedRecord {
@@ -345,7 +369,33 @@ impl ArchivalShim {
         Some(record)
     }
 
+    /// Tier via shared `shim-core::storage::tier_for_age` policy (SPEC §4).
+    /// Maps local Hot/Warm/Cold day thresholds onto shared Hot→Warm→Cold lifecycle.
+    pub fn tier_via_shared_policy(&self, age_days: u64) -> StorageTier {
+        StorageTier::from(shim_core::storage::tier_for_age(
+            age_days,
+            self.hot_days as u64,
+            self.cold_days as u64,
+        ))
+    }
+
+    /// Shared-policy S3 destination (consolidation Pair B).
+    pub fn s3_dest(&self) -> shim_core::S3Dest {
+        shim_core::S3Dest {
+            bucket: self.bucket.clone(),
+            region: self.s3_region.clone(),
+            prefix: self.s3_prefix.clone(),
+            force_path_style: self.s3_force_path_style,
+        }
+    }
+
     /// Check if a record's retention has expired.
+    /// Deprecated (Loop16): per-record `retention_until` only; prefer
+    /// `expired_via_shared_policy` for unified retention. Kept for compat.
+    #[deprecated(
+        since = "2.1.0",
+        note = "Use expired_via_shared_policy(now_epoch_secs) for unified retention"
+    )]
     pub fn is_retention_expired(&self, record: &ArchivedRecord) -> bool {
         if let Ok(until) = record
             .retention_until
@@ -355,6 +405,59 @@ impl ArchivalShim {
         } else {
             false
         }
+    }
+
+    /// Expiry via shared `shim-core::storage` policy (Loop15 parity with backup,
+    /// Loop23 per-table fix). Maps `archive_log` (RFC3339 `archived_at`) to
+    /// `RetentionRecord`; unparsable timestamps are epoch 0 (expire ghosts).
+    /// Per-table `retention_rules[table].age_days` wins, else `retention_days` —
+    /// matches how `retention_until` is minted at archival time, but applies
+    /// current rules retroactively (policy change takes effect immediately).
+    /// Legacy `is_retention_expired` (per-record `retention_until`) kept for compat.
+    pub fn expired_via_shared_policy(&self, now_epoch_secs: u64) -> Vec<String> {
+        use std::collections::HashMap;
+        // Group indices by table so each group gets its own retention_days.
+        let mut by_table: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, r) in self.archive_log.iter().enumerate() {
+            by_table.entry(r.table.as_str()).or_default().push(i);
+        }
+        let mut out = Vec::new();
+        for (table, idxs) in by_table {
+            let retention = self
+                .retention_rules
+                .get(table)
+                .map(|r| r.age_days)
+                .unwrap_or(self.retention_days);
+            let recs: Vec<shim_core::storage::RetentionRecord> = idxs
+                .iter()
+                .map(|&i| {
+                    let r = &self.archive_log[i];
+                    let created = r
+                        .archived_at
+                        .parse::<chrono::DateTime<chrono::Utc>>()
+                        .map(|t| t.timestamp().max(0) as u64)
+                        .unwrap_or(0);
+                    let tier = match r.storage_tier {
+                        StorageTier::Hot => shim_core::storage::StorageTier::Hot,
+                        StorageTier::Warm => shim_core::storage::StorageTier::Warm,
+                        StorageTier::Cold => shim_core::storage::StorageTier::Cold,
+                    };
+                    shim_core::storage::RetentionRecord {
+                        name: r.id.clone(),
+                        created_epoch_secs: created,
+                        is_wal: false,
+                        base_name: None,
+                        tier,
+                    }
+                })
+                .collect();
+            out.extend(shim_core::storage::expired_records(
+                &recs,
+                now_epoch_secs,
+                retention,
+            ));
+        }
+        out
     }
 
     /// Build a local blob store with max_bytes guard (10 MiB).
@@ -642,6 +745,19 @@ mod tests {
     }
 
     #[test]
+    fn test_storage_tier_roundtrips_core() {
+        // Loop19: total bijection with shim-core storage tier (Lean tier_roundtrip).
+        for (local, core) in [
+            (StorageTier::Hot, shim_core::storage::StorageTier::Hot),
+            (StorageTier::Warm, shim_core::storage::StorageTier::Warm),
+            (StorageTier::Cold, shim_core::storage::StorageTier::Cold),
+        ] {
+            assert_eq!(shim_core::storage::StorageTier::from(local.clone()), core);
+            assert_eq!(StorageTier::from(core), local);
+        }
+    }
+
+    #[test]
     fn test_storage_tier_display() {
         assert_eq!(StorageTier::Hot.to_string(), "hot");
         assert_eq!(StorageTier::Warm.to_string(), "warm");
@@ -708,7 +824,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_is_retention_expired() {
+        // Loop22: sole legacy lock — per-record `retention_until` helper.
+        // Canonical is `expired_via_shared_policy`; removal blocked until 3.0.0.
         let shim = ArchivalShim::new();
         let mut record = ArchivedRecord {
             id: "test".to_string(),
@@ -759,6 +878,48 @@ mod tests {
         let mut shim = ArchivalShim::new();
         let purged = shim.purge_expired();
         assert_eq!(purged, 0);
+    }
+
+    #[test]
+    fn test_shared_policy_respects_per_table_retention() {
+        // Loop23: `retention_rules[table].age_days` wins over global `retention_days`.
+        let mut shim = ArchivalShim::new();
+        shim.retention_days = 60;
+        shim.retention_rules.insert(
+            "short".to_string(),
+            RetentionRule {
+                table: "short".to_string(),
+                age_days: 7,
+                lifecycle_days: 0,
+                storage_tier: StorageTier::Cold,
+            },
+        );
+        let old = chrono::Utc::now() - chrono::Duration::days(30);
+        for (id, table) in [("a", "short"), ("b", "long")] {
+            shim.archive_log.push(ArchivedRecord {
+                id: id.to_string(),
+                table: table.to_string(),
+                original_size_bytes: 100,
+                archived_size_bytes: 50,
+                archive_path: "path".to_string(),
+                archived_at: old.to_rfc3339(),
+                storage_tier: StorageTier::Cold,
+                retention_until: (chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339(),
+                compressed: false,
+            });
+        }
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let mut expired = shim.expired_via_shared_policy(now);
+        expired.sort();
+        // 30d old: expires under 7d rule, lives under global 60d rule.
+        assert!(
+            expired.contains(&"a".to_string()),
+            "short table should expire"
+        );
+        assert!(
+            !expired.contains(&"b".to_string()),
+            "global table should live"
+        );
     }
 
     #[test]

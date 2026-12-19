@@ -219,9 +219,17 @@ impl QueueShim {
     }
 
     pub fn retry_delay(&self, attempt: u32) -> Duration {
-        let delay_secs = self.retry_base_secs * 2u32.saturating_pow(attempt.min(31)) as u64;
-        let capped = delay_secs.min(self.retry_max_secs);
-        Duration::from_secs(capped)
+        // SPEC §5: shared core policy, deterministic mode preserves
+        // historical queue behavior (no jitter; DLQ path is timing-sensitive).
+        shim_core::compute_delay(
+            attempt,
+            &shim_core::RetryConfig {
+                max_retries: self.max_retries,
+                base_delay_secs: self.retry_base_secs,
+                max_delay_secs: self.retry_max_secs,
+                jitter: shim_core::JitterMode::None,
+            },
+        )
     }
 
     pub async fn drain_dlq(&mut self) -> Vec<ArchivedJob> {
@@ -581,6 +589,25 @@ mod tests {
         let shim = QueueShim::new();
         let d = shim.retry_delay(20);
         assert!(d.as_secs() <= shim.retry_max_secs);
+    }
+
+    #[test]
+    fn test_dlq_timing_exact_no_jitter() {
+        // Loop19 DLQ audit (Lean `dlq_exact_vs_jitter`): queue uses core None mode
+        // (deterministic, timing-sensitive DLQ) — intentionally NOT Full jitter
+        // like the scheduler. Estate `outbox-kit` covers durable dispatch; this
+        // DLQ is in-process only.
+        let shim = QueueShim::new();
+        let expected = shim_core::compute_delay(
+            2,
+            &shim_core::RetryConfig {
+                max_retries: shim.max_retries,
+                base_delay_secs: shim.retry_base_secs,
+                max_delay_secs: shim.retry_max_secs,
+                jitter: shim_core::JitterMode::None,
+            },
+        );
+        assert_eq!(shim.retry_delay(2), expected);
     }
 
     #[test]

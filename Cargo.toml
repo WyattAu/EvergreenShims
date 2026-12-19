@@ -63,8 +63,8 @@ serde_json = "1"
 toml = "0.8"
 
 # HTTP/Networking (ring-free: uses aws-lc-rs for musl static builds)
-reqwest = { version = "0.12", features = ["json", "rustls-tls-no-provider", "http2"], default-features = false }
-axum = "0.7"
+reqwest = { version = "0.13", features = ["json", "rustls-no-provider", "http2"], default-features = false }
+axum = "0.8"
 tower = "0.5"
 hyper = { version = "1", features = ["full"] }
 
