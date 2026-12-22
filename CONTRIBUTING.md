@@ -29,7 +29,7 @@ The pre-commit hook enforces:
 
 The commit-msg hook enforces Conventional Commits format:
 
-```
+```text
 type(scope): description
 ```
 

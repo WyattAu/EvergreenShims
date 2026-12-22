@@ -8,7 +8,7 @@ Scaffold from 10-loop research synthesis (SPEC v1.0).
 # Single-file spec (no lakefile yet):
 lean lean/ShimSpec.lean  # must print nothing (zero errors)
 # Verified green on Lean 4.27.0, 4.29.0, and 4.35.0 (no Mathlib, no sorry).
-# lean-toolchain still pins 4.15.0 (not installed here — unverified on 4.15).
+# lean-toolchain still pins 4.15.0 (not installed here - unverified on 4.15).
 # TODO: bump the pin to a verified version and/or `lake init` so `lake build`
 # works in CI.
 ```

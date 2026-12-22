@@ -1,4 +1,4 @@
-# AGENTS.md — EvergreenShims
+# AGENTS.md: EvergreenShims
 
 <!-- gen-agents-md v1 managed: begin (regenerate with scripts/gen-agents-md.py) -->
 Generated 2026-12-09 from engineering-standards/estate.yml.
@@ -10,7 +10,7 @@ Generated 2026-12-09 from engineering-standards/estate.yml.
 | area | infra |
 | status | infra |
 | crates.io | none published |
-| site | https://evergreenshims.wyattau.com/ |
+| site | <https://evergreenshims.wyattau.com/> |
 | docs tier | k |
 
 **Canon**: validation ladder and invariants live in engineering-standards/
