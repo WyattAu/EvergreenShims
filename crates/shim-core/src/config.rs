@@ -992,6 +992,7 @@ fn is_valid_cron(expr: &str) -> bool {
 mod tests {
     use super::*;
     use serial_test::serial;
+    use units::bytes;
 
     #[test]
     fn test_process_config_default_command_is_empty() {
@@ -1292,7 +1293,7 @@ mod tests {
     #[test]
     fn test_resource_quota_serialization() {
         let quota = ResourceQuota {
-            max_memory_bytes: Some(1024 * 1024 * 1024),
+            max_memory_bytes: Some(bytes::GIB),
             max_cpu_percent: Some(80.0),
             max_open_files: Some(1024),
             max_connections: Some(100),
@@ -1302,7 +1303,7 @@ mod tests {
         assert!(json.contains("max_cpu_percent"));
 
         let deser: ResourceQuota = serde_json::from_str(&json).unwrap();
-        assert_eq!(deser.max_memory_bytes, Some(1024 * 1024 * 1024));
+        assert_eq!(deser.max_memory_bytes, Some(bytes::GIB));
         assert_eq!(deser.max_cpu_percent, Some(80.0));
         assert_eq!(deser.max_open_files, Some(1024));
         assert_eq!(deser.max_connections, Some(100));

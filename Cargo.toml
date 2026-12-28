@@ -80,6 +80,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 validkit = { version = "1.3", features = ["url"] }
 blobkit = { version = "0.4", features = ["s3"] }
 otelkit = { version = "2.0", features = ["otlp"] }
+units-kit = "0.2"
 
 # Database (ring-free: uses aws-lc-rs for musl static builds)
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "mysql"] }

@@ -703,13 +703,14 @@ impl Default for TenantIsolator {
 mod tests {
     use super::*;
     use crate::config::ResourceQuota;
+    use units::bytes;
 
     fn test_config() -> Config {
         Config {
             tenants: vec![
                 TenantConfig {
                     tenant_id: "tenant-a".into(),
-                    max_memory_bytes: Some(1024 * 1024),
+                    max_memory_bytes: Some(bytes::MIB),
                     max_cpu_percent: Some(50.0),
                     max_requests_per_sec: Some(100),
                     allowed_features: vec!["feature-x".into(), "feature-y".into()],
@@ -718,7 +719,7 @@ mod tests {
                 },
                 TenantConfig {
                     tenant_id: "tenant-b".into(),
-                    max_memory_bytes: Some(2 * 1024 * 1024),
+                    max_memory_bytes: Some(2 * bytes::MIB),
                     max_cpu_percent: None,
                     max_requests_per_sec: None,
                     allowed_features: vec![],
@@ -821,7 +822,7 @@ mod tests {
     fn test_check_quota_memory_exceeded() {
         let config = test_config();
         let mut isolator = TenantIsolator::from_config(&config).unwrap();
-        isolator.record_memory("tenant-a", 2 * 1024 * 1024);
+        isolator.record_memory("tenant-a", 2 * bytes::MIB);
         assert!(!isolator.check_quota("tenant-a"));
     }
 
@@ -867,7 +868,7 @@ mod tests {
             TenantQuotaResult::Allowed
         );
 
-        isolator.record_memory("tenant-a", 2 * 1024 * 1024);
+        isolator.record_memory("tenant-a", 2 * bytes::MIB);
         assert_eq!(
             isolator.check_quota_hardened("tenant-a"),
             TenantQuotaResult::MemoryExceeded
@@ -1037,7 +1038,7 @@ mod tests {
         let mut isolator = TenantIsolator::from_config(&config).unwrap();
         isolator.record_memory("tenant-a", 1024);
 
-        isolator.record_memory("tenant-a", 2 * 1024 * 1024);
+        isolator.record_memory("tenant-a", 2 * bytes::MIB);
         isolator.check_quota("tenant-a");
 
         let log = isolator.audit_log();
@@ -1057,7 +1058,7 @@ mod tests {
         isolator.set_max_audit_entries(5);
 
         for _ in 0..10 {
-            isolator.record_memory("tenant-a", 2 * 1024 * 1024);
+            isolator.record_memory("tenant-a", 2 * bytes::MIB);
             isolator.check_quota("tenant-a");
         }
 
@@ -1068,7 +1069,7 @@ mod tests {
     fn test_audit_entry_timestamp_format() {
         let config = test_config();
         let mut isolator = TenantIsolator::from_config(&config).unwrap();
-        isolator.record_memory("tenant-a", 2 * 1024 * 1024);
+        isolator.record_memory("tenant-a", 2 * bytes::MIB);
         isolator.check_quota("tenant-a");
 
         let log = isolator.audit_log();
@@ -1139,7 +1140,7 @@ mod tests {
     fn test_rejected_count_increments() {
         let config = test_config();
         let mut isolator = TenantIsolator::from_config(&config).unwrap();
-        isolator.record_memory("tenant-a", 2 * 1024 * 1024);
+        isolator.record_memory("tenant-a", 2 * bytes::MIB);
 
         for _ in 0..5 {
             isolator.check_quota("tenant-a");
@@ -1173,7 +1174,7 @@ mod tests {
     fn test_metrics_includes_new_fields() {
         let config = test_config();
         let mut isolator = TenantIsolator::from_config(&config).unwrap();
-        isolator.record_memory("tenant-a", 2 * 1024 * 1024);
+        isolator.record_memory("tenant-a", 2 * bytes::MIB);
         isolator.check_quota("tenant-a");
 
         let metrics = isolator.metrics();

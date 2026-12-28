@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+use units::time;
+
 /// Lifecycle tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum StorageTier {
@@ -61,7 +63,7 @@ pub struct RetentionRecord {
 
 /// Cutoff epoch: records older than `now - retention_days` expire.
 pub fn retention_cutoff_epoch(now_epoch_secs: u64, retention_days: u32) -> u64 {
-    now_epoch_secs.saturating_sub(retention_days as u64 * 86_400)
+    now_epoch_secs.saturating_sub(retention_days as u64 * time::SECS_PER_DAY)
 }
 
 /// Decide expiry for base backups + WAL (pgBackRest rule):
@@ -135,14 +137,14 @@ mod tests {
         let recs = vec![
             RetentionRecord {
                 name: "base-1".into(),
-                created_epoch_secs: now - 5 * 86_400,
+                created_epoch_secs: now - 5 * time::SECS_PER_DAY,
                 is_wal: false,
                 base_name: None,
                 tier: StorageTier::Hot,
             },
             RetentionRecord {
                 name: "wal-1".into(),
-                created_epoch_secs: now - 40 * 86_400,
+                created_epoch_secs: now - 40 * time::SECS_PER_DAY,
                 is_wal: true,
                 base_name: Some("base-1".into()),
                 tier: StorageTier::Warm,
@@ -158,14 +160,14 @@ mod tests {
         let recs = vec![
             RetentionRecord {
                 name: "base-0".into(),
-                created_epoch_secs: now - 40 * 86_400,
+                created_epoch_secs: now - 40 * time::SECS_PER_DAY,
                 is_wal: false,
                 base_name: None,
                 tier: StorageTier::Hot,
             },
             RetentionRecord {
                 name: "wal-0".into(),
-                created_epoch_secs: now - 39 * 86_400,
+                created_epoch_secs: now - 39 * time::SECS_PER_DAY,
                 is_wal: true,
                 base_name: Some("base-0".into()),
                 tier: StorageTier::Warm,
@@ -184,14 +186,14 @@ mod tests {
         for i in 0..5_000u64 {
             recs.push(RetentionRecord {
                 name: format!("base-{i}"),
-                created_epoch_secs: now - (i % 60) * 86_400,
+                created_epoch_secs: now - (i % 60) * time::SECS_PER_DAY,
                 is_wal: false,
                 base_name: None,
                 tier: StorageTier::Hot,
             });
             recs.push(RetentionRecord {
                 name: format!("wal-{i}"),
-                created_epoch_secs: now - 40 * 86_400,
+                created_epoch_secs: now - 40 * time::SECS_PER_DAY,
                 is_wal: true,
                 base_name: Some(format!("base-{i}")),
                 tier: StorageTier::Warm,

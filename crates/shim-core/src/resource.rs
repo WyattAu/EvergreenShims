@@ -424,6 +424,7 @@ fn read_cpu_times_static() -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use units::bytes;
 
     #[test]
     fn test_resource_usage_default() {
@@ -508,7 +509,7 @@ mod tests {
     fn test_metrics_export() {
         let registry = Registry::new();
         let quota = ResourceQuota {
-            max_memory_bytes: Some(1024 * 1024 * 1024),
+            max_memory_bytes: Some(bytes::GIB),
             max_cpu_percent: Some(80.0),
             max_open_files: Some(1024),
             max_connections: Some(100),
